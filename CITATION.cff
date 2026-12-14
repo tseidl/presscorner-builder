@@ -22,4 +22,4 @@ identifiers:
     description: "Software concept DOI (all versions; v0.1.0 is 10.5281/zenodo.21538766)"
   - type: doi
     value: 10.5281/zenodo.21536427
-    description: "Concept DOI of the accompanying dataset (all versions; v2026.07 is 10.5281/zenodo.21536428)"
+    description: "Concept DOI of the accompanying dataset (all versions; v2026.12 is 10.5281/zenodo.25193425, v2026.07 is 10.5281/zenodo.21536428)"

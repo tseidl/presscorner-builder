@@ -13,7 +13,16 @@ from presscorner_builder.api import (
     DetailFetchOutcome,
     WindowFetchError,
 )
-from presscorner_builder.pipeline import SearchSpec, run_windows, update_dataset
+from presscorner_builder.config import Config
+from presscorner_builder.pipeline import (
+    SearchSpec,
+    _resolve_values,
+    build_corpus,
+    output_path,
+    run_windows,
+    update_dataset,
+    update_range,
+)
 from presscorner_builder.store import Store
 
 
@@ -201,8 +210,8 @@ def test_limit_leaves_remaining_windows_queued(tmp_path: Path, sample_detail) ->
     ]
 
 
-# Verify keyword and commissioner searches are unioned before one detail request.
-def test_search_filter_values_are_unioned(tmp_path: Path, sample_detail) -> None:
+# Verify values within a field are alternatives and different fields must all match.
+def test_search_filters_or_within_and_across_fields(tmp_path: Path, sample_detail) -> None:
     window = (date(2020, 1, 1), date(2020, 1, 31))
     key = ("2020-01-01", "2020-01-31")
     api = FakePipelineAPI(
@@ -214,14 +223,20 @@ def test_search_filter_values_are_unioned(tmp_path: Path, sample_detail) -> None
         api,
         Store(tmp_path),
         [window],
-        search=SearchSpec(keywords=("trade", "growth"), commissioners=("person",)),
+        search=SearchSpec(keywords=("trade", "growth"), commissioners=("881",)),
         progress=False,
     )
 
     assert result.new_documents == 1
-    assert [call.get("keyword") for call in api.search_calls[:2]] == ["trade", "growth"]
-    assert api.search_calls[2]["commissioner"] == "person"
+    assert api.search_calls == [
+        {"language": "en", "document_types": None, "keyword": "trade", "commissioner": "881"},
+        {"language": "en", "document_types": None, "keyword": "growth", "commissioner": "881"},
+    ]
 
+
+# Verify an unfiltered spec still produces exactly one request per window.
+def test_unfiltered_search_spec_has_one_variant() -> None:
+    assert SearchSpec().variants() == [{}]
 
 # Verify fresh full updates persist their selected scope and use its exact filter.
 @pytest.mark.parametrize(
@@ -297,3 +312,115 @@ def test_incremental_update_uses_recorded_active_scope(
     )
 
     assert api.search_calls[0]["document_types"] == list(ACTIVE_TYPE_CODES)
+
+
+# Verify a stored document whose event date changed server-side is re-fetched and replaced.
+def test_redated_document_is_refetched(tmp_path: Path, sample_detail) -> None:
+    store = Store(tmp_path)
+    old_window = (date(2025, 9, 1), date(2025, 9, 30))
+    new_window = (date(2026, 11, 1), date(2026, 11, 30))
+    first = FakePipelineAPI(
+        {("2025-09-01", "2025-09-30"): [_summary("FS/25/2169", "2025-09-23")]},
+        {"FS/25/2169": _detail(sample_detail, "FS/25/2169", "2025-09-23")},
+    )
+    run_windows(first, store, [old_window], progress=False)
+
+    second = FakePipelineAPI(
+        {("2026-11-01", "2026-11-30"): [_summary("FS/25/2169", "2026-11-21")]},
+        {"FS/25/2169": _detail(sample_detail, "FS/25/2169", "2026-11-21")},
+    )
+    result = run_windows(second, store, [new_window], progress=False)
+
+    assert result.new_documents == 0
+    assert result.updated_documents == 1
+    assert store.load()["date"].tolist() == ["2026-11-21"]
+
+
+# Verify an unchanged stored document is not fetched again.
+def test_unchanged_document_is_not_refetched(tmp_path: Path, sample_detail) -> None:
+    store = Store(tmp_path)
+    window = (date(2020, 1, 1), date(2020, 1, 31))
+    summaries = {("2020-01-01", "2020-01-31"): [_summary("IP/20/1", "2020-01-10")]}
+    details = {"IP/20/1": _detail(sample_detail, "IP/20/1", "2020-01-10")}
+    run_windows(FakePipelineAPI(summaries, details), store, [window], progress=False)
+
+    result = run_windows(
+        FakePipelineAPI(summaries, {}), store, [window], progress=False
+    )
+
+    assert result.new_documents == 0
+    assert result.updated_documents == 0
+    assert result.pending_refs == 0
+
+
+# Verify update re-searches a month before the cutoff and clamps future-dated cutoffs.
+def test_update_range_overlaps_cutoff_and_clamps_future_dates(
+    tmp_path: Path, record_factory
+) -> None:
+    store = Store(tmp_path)
+    store.save([record_factory(date="2026-07-24")])
+    assert update_range(store, until_date=date(2026, 12, 14)) == (
+        date(2026, 6, 24),
+        date(2026, 12, 14),
+    )
+
+    store.save([record_factory(document_id="cldr_27_1", date="2027-03-01")])
+    assert update_range(store, until_date=date(2026, 12, 14)) == (
+        date(2026, 11, 14),
+        date(2026, 12, 14),
+    )
+
+
+# Verify update refuses a corpus built from a YAML config.
+def test_update_refuses_config_built_corpus(tmp_path: Path, record_factory) -> None:
+    store = Store(tmp_path)
+    store.save([record_factory(date="2020-01-15")])
+    store.write_metadata(config_digest="abc")
+
+    with pytest.raises(ValueError, match="built from a YAML config"):
+        update_dataset(FakePipelineAPI({}, {}), store, progress=False)
+
+
+class LookupAPI(FakePipelineAPI):
+    """Add the commissioner and policy lookup lists to the fake API."""
+
+    # Return a fixed lookup list for filter resolution.
+    def get_lookup(self, kind: str, **kwargs: Any) -> list[dict[str, Any]]:
+        del kwargs
+        if kind == "commissioners":
+            return [{"ky": 2099, "code": "RIBERA", "shortDescription": "Teresa Ribera"}]
+        return [{"ky": 20, "code": "COMPETY", "description": "Competition"}]
+
+
+# Verify names and codes resolve to numeric keys, numbers pass through, unknowns fail.
+def test_filter_values_resolve_to_numeric_keys() -> None:
+    api = LookupAPI({}, {})
+
+    assert _resolve_values(api, "commissioners", ["teresa ribera", "166"], "en") == (
+        "2099",
+        "166",
+    )
+    assert _resolve_values(api, "policies", ["COMPETY"], "en") == ("20",)
+    with pytest.raises(ValueError, match="presscorner lookup policies"):
+        _resolve_values(api, "policies", ["Fisheries"], "en")
+
+
+# Verify a changed data selection cannot silently resume into an existing corpus.
+def test_build_refuses_changed_corpus_settings(tmp_path: Path) -> None:
+    first = Config.model_validate(
+        {"data": {"mode": "descriptive", "keywords": ["climate"], "start_date": "2020-01-01", "end_date": "2020-01-31"}, "output": {"output_directory": str(tmp_path)}}
+    )
+    store = Store(output_path(first))
+    api = LookupAPI({}, {})
+    build_corpus(first, api, store, progress=False)
+
+    slower = first.model_copy(
+        update={"processing": first.processing.model_copy(update={"request_delay": 2.0})}
+    )
+    build_corpus(slower, api, Store(output_path(slower)), progress=False)
+
+    changed = Config.model_validate(
+        {"data": {"mode": "descriptive", "keywords": ["energy"], "start_date": "2020-01-01", "end_date": "2020-01-31"}, "output": {"output_directory": str(tmp_path)}}
+    )
+    with pytest.raises(ValueError, match="--fresh"):
+        build_corpus(changed, api, Store(output_path(changed)), progress=False)

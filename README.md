@@ -10,7 +10,7 @@ The [Press Corner](https://ec.europa.eu/commission/presscorner) is the European 
 No web scraping knowledge required. If you can run two commands in a terminal, you can use this.
 
 <!-- STATS:OVERVIEW -->
-**130,544 documents** · 1975-03-11 to 2026-07-24 · 32 document types · EN language edition
+**131,558 documents** · 1975-03-11 to 2026-12-14 · 33 document types · EN language edition
 <!-- /STATS:OVERVIEW -->
 
 The published dataset is refreshed every few months. If you don't want to wait for the next refresh, `presscorner update` brings your local copy to today in minutes — whatever the current cut-off.
@@ -36,6 +36,7 @@ data:
   document_types: [SPEECH, STATEMENT]
   start_date: 2019-12-01
   keywords: ["climate"]
+  commissioners: ["Ursula von der Leyen"]
 
 output:
   output_directory: ./output
@@ -46,12 +47,12 @@ output:
 presscorner build config.yaml
 ```
 
-This produces `output/vdl-climate.parquet` plus a metadata sidecar recording exactly how the corpus was built (config hash, package version, run date) — share the YAML in your replication package and the corpus is fully reproducible. If you already know which documents you want, use `mode: fixed` with a list of reference numbers instead.
+This produces `output/vdl-climate.parquet` plus a metadata sidecar recording exactly how the corpus was built (config hash, package version, run date) — share the YAML in your replication package and the corpus is fully reproducible. Filters combine the way you would expect: several values in one field are alternatives (`keywords: ["climate", "energy"]` = either), different fields must all match. Commissioners and policy areas can be given by name or code; `presscorner lookup commissioners` and `presscorner lookup policies` list the valid values (the API lists only the current College, so for earlier commissioners filter on the `commissioners` column afterwards). If you already know which documents you want, use `mode: fixed` with a list of reference numbers instead.
 
 **2. Or take the complete dataset.** Download the pre-built full corpus and top it up to today:
 
 ```bash
-presscorner download   # fetch the published full dataset (~460 MB)
+presscorner download   # fetch the published full dataset (~485 MB)
 presscorner update     # top it up from its cut-off date to today
 ```
 
@@ -71,28 +72,28 @@ Already have a copy of the dataset from a colleague? Drop it in `data/` and run 
 
 ## What's in the dataset
 
-The Press Corner is the successor of **[RAPID](https://cordis.europa.eu/article/id/7621-commission-press-releases-available-on-the-internet)**, the press database of the Commission's Spokesperson's Service, whose records reach back to 1985 — the old [`europa.eu/rapid`](https://europa.eu/rapid/) address still redirects into the Press Corner today. The current website only advertises nine document types, but the archive behind the API still contains the full RAPID legacy — including press material from the Council, the Court of Justice, and other EU institutions, and digests of European Council conclusions back to the very first European Council (Dublin, March 1975). `presscorner-builder` collects all of it. To our knowledge this is not documented anywhere else.
+The Press Corner is the successor of **[RAPID](https://cordis.europa.eu/article/id/7621-commission-press-releases-available-on-the-internet)**, the press database of the Commission's Spokesperson's Service, whose records reach back to 1985 — the old [`europa.eu/rapid`](https://europa.eu/rapid/) address still redirects into the Press Corner today. The current website only advertises ten document types, but the archive behind the API still contains the full RAPID legacy — including press material from the Council, the Court of Justice, and other EU institutions, and digests of European Council conclusions back to the very first European Council (Dublin, March 1975). `presscorner-builder` collects all of it. To our knowledge this is not documented anywhere else.
 
 <!-- STATS:TYPES -->
 | Code | What it is | Documents | Coverage |
 |---|---|---:|---|
-| `IP` | Press release | 51,303 | 1985–2026 |
-| `SPEECH` | Speech | 24,886 | 1985–2026 |
+| `IP` | Press release | 51,595 | 1985–2026 |
+| `SPEECH` | Speech | 25,310 | 1985–2026 |
 | `MEMO` | Memo / background note | 11,421 | 1985–2022 |
 | `BIO` | Spokesperson's briefing (legacy) | 8,620 | 1985–2000 |
-| `MEX` | Daily news (Midday Express) | 6,175 | 2001–2026 |
+| `MEX` | Daily news (Midday Express) | 6,275 | 2001–2026 |
 | `PRES` | Council of the EU press release (legacy) | 4,479 | 1992–2013 |
-| `STATEMENT` | Statement | 3,944 | 2014–2026 |
+| `STATEMENT` | Statement | 4,042 | 2014–2026 |
 | `STAT` | Eurostat release (legacy) | 3,409 | 2001–2019 |
 | `PESC` | CFSP declaration (legacy) | 2,452 | 1994–2013 |
 | `BEI` | European Investment Bank (legacy) | 2,106 | 2001–2014 |
 | `CES` | European Economic and Social Committee (legacy) | 2,059 | 1995–2014 |
 | `CJE` | Court of Justice press release (legacy) | 1,691 | 1994–2014 |
 | `COR` | Committee of the Regions (legacy) | 1,223 | 1995–2014 |
+| `QANDA` | Questions and answers | 980 | 2019–2026 |
 | `P` | Early press note (legacy) | 960 | 1985–1995 |
-| `QANDA` | Questions and answers | 945 | 2019–2026 |
-| `AC` | News article | 937 | 2014–2026 |
-| `FS` | Factsheet | 834 | 2015–2026 |
+| `AC` | News article | 947 | 2014–2026 |
+| `FS` | Factsheet | 873 | 2015–2026 |
 | `CLDR` | Calendar (legacy) | 715 | 2009–2025 |
 | `AGENDA` | Weekly agenda (legacy) | 622 | 2005–2020 |
 | `ECA` | Court of Auditors (legacy) | 470 | 1995–2014 |
@@ -101,12 +102,13 @@ The Press Corner is the successor of **[RAPID](https://cordis.europa.eu/article/
 | `OLAF` | European Anti-Fraud Office (legacy) | 183 | 2001–2015 |
 | `EDPS` | European Data Protection Supervisor (legacy) | 126 | 2005–2014 |
 | `WM` | Week in the media (legacy) | 105 | 2014–2021 |
-| `INF` | Infringement decisions | 71 | 2019–2026 |
-| `READ` | Read-out | 57 | 2020–2026 |
+| `INF` | Infringement decisions | 74 | 2019–2026 |
+| `READ` | Read-out | 63 | 2020–2026 |
 | `DN` | Daily news bulletin (legacy) | 55 | 2005–2005 |
 | `EPSO` | European Personnel Selection Office (legacy) | 35 | 2003–2009 |
 | `COUNTRY` | Country information (legacy) | 21 | 2019–2022 |
 | `ETW` | Enterprise Europe Network (legacy) | 14 | 2011–2012 |
+| `JP` | Joint press release | 7 | 2026–2026 |
 | `TRANS` | Transcript (legacy) | 2 | 2012–2012 |
 <!-- /STATS:TYPES -->
 
@@ -134,6 +136,7 @@ Two honest caveats:
 Scrapes fail silently: connections drop, servers hiccup, and you end up with holes you never notice. Two safeguards protect against this:
 
 - All fetching happens in **calendar-month windows**, so an interruption costs at most one month, and every run is resumable — failed windows and documents are remembered and retried on the next run.
+- `presscorner update` re-checks the month before your cut-off, because many documents are posted days or weeks after their date (speeches: typically about two weeks). It also refreshes documents the Commission has since re-dated, such as revised factsheets.
 - `presscorner audit` compares, month by month, how many documents the EC API reports against how many your local file contains, and prints any mismatch. `presscorner audit --fix` re-fetches the deficient months.
 
 ```bash
@@ -152,6 +155,7 @@ presscorner audit --fix    # repair them
 | `presscorner status` | Show counts, date range, cut-off, pending retries |
 | `presscorner export --by-type` | Optional per-type Parquet files (`speeches.parquet`, …) |
 | `presscorner init` | Write an example YAML config |
+| `presscorner lookup commissioners\|policies` | List valid commissioner and policy-area filter values |
 
 All commands take `--data-dir` (default `./data`) and are safe to interrupt and re-run.
 
@@ -177,11 +181,11 @@ One row per document.
 | `detail_ok` | Whether the full document fetch succeeded (a few always fail server-side) |
 | `scraped_at` | Retrieval timestamp |
 
-Multi-valued fields are `"; "`-joined strings. By default the English edition is collected; `update`/`build` accept other language codes but the published dataset is English.
+Multi-valued fields are `"; "`-joined strings. By default the English edition is collected; `build` accepts other language codes, while `update` and `audit` maintain the English full dataset.
 
 ## Dataset versioning and citation
 
-The full dataset is published on Zenodo with a versioned DOI; versions are named by cut-off (`v2026.07` = complete through July 2026). `presscorner download` always tells you which version you got. Whatever the published version, `presscorner update` brings your local copy to today.
+The full dataset is published on Zenodo with a versioned DOI; versions are named by cut-off (`v2026.12` = complete through December 2026). `presscorner download` always tells you which version you got. Whatever the published version, `presscorner update` brings your local copy to today.
 
 If you use the dataset or the package, please cite both:
 
@@ -191,7 +195,7 @@ If you use the dataset or the package, please cite both:
   title     = {EC Press Corner Complete Document Dataset (1975--2026)},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.21536427},
-  note      = {Dataset version v2026.07}
+  note      = {Dataset version v2026.12}
 }
 
 @software{seidl_presscorner_builder,
@@ -202,11 +206,11 @@ If you use the dataset or the package, please cite both:
 }
 ```
 
-The dataset DOI above is the Zenodo *concept DOI*, which always resolves to the latest version. For reproducibility, cite the *version DOI* of the release you actually used (listed on the [Zenodo record](https://zenodo.org/records/21536428); for v2026.07 it is `10.5281/zenodo.21536428`) and state the version number.
+The dataset DOI above is the Zenodo *concept DOI*, which always resolves to the latest version. For reproducibility, cite the *version DOI* of the release you actually used (listed on the [Zenodo record](https://zenodo.org/records/25193425); for v2026.12 it is `10.5281/zenodo.25193425`, for v2026.07 `10.5281/zenodo.21536428`) and state the version number.
 
 ## For maintainers
 
-- Refresh cycle: every few months, run `presscorner update && presscorner audit --fix`, then `python scripts/update-readme-stats.py`, publish the new parquet as a Zenodo version, and update `dataset-manifest.json` (version, cut-off, URL, sha256).
+- Refresh cycle: every few months, run `presscorner update --data-dir ~/data/presscorner && presscorner audit --fix --data-dir ~/data/presscorner` (the maintainer copy lives outside the repo), then `python scripts/update-readme-stats.py`, publish the new parquet as a Zenodo version, and update `dataset-manifest.json` (version, cut-off, URL, sha256).
 - Scraping is polite by design: ≥1s request delay, honest User-Agent, exponential backoff, no parallel requests.
 
 ## Authors

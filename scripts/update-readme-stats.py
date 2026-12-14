@@ -16,6 +16,7 @@ import pandas as pd
 # Human-readable labels for type codes, incl. legacy RAPID series the UI no longer lists
 TYPE_LABELS = {
     "IP": "Press release",
+    "JP": "Joint press release",
     "SPEECH": "Speech",
     "MEX": "Daily news (Midday Express)",
     "MEMO": "Memo / background note",

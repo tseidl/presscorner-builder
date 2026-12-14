@@ -236,6 +236,12 @@ def download_dataset(
         if temp_path.exists():
             temp_path.unlink()
 
+    # Pending work recorded for a previous file does not apply to the new release.
+    for ledger in ("failed-windows.json", "failed-refs.json"):
+        stale = directory / ledger
+        if stale.exists():
+            stale.unlink()
+
     version = str(manifest["version"]) if manifest is not None else None
     cutoff = str(manifest["cutoff"]) if manifest is not None else parquet_cutoff
     scope = str(manifest.get("scope", "all")) if manifest is not None else "all"

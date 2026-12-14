@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
 from presscorner_builder import __version__
@@ -21,8 +21,10 @@ from presscorner_builder.pipeline import (
     RunResult,
     build_corpus,
     dry_run_windows,
+    ensure_full_archive_dataset,
     output_path,
     update_dataset,
+    update_range,
 )
 from presscorner_builder.store import DatasetScope, Store
 from presscorner_builder.windows import month_windows
@@ -161,6 +163,12 @@ def build_parser() -> argparse.ArgumentParser:
         "path", type=Path, nargs="?", default=Path("./config.yaml")
     )
 
+    lookup_parser = subparsers.add_parser(
+        "lookup",
+        help="List valid commissioner or policy-area values for build configs.",
+    )
+    lookup_parser.add_argument("kind", choices=["commissioners", "policies"])
+
     export_parser = subparsers.add_parser("export", help="Export type subsets or CSV.")
     export_parser.add_argument("--data-dir", type=Path, default=Path("./data"))
     export_parser.add_argument("--by-type", action="store_true")
@@ -176,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
 # Print a standard summary and return the correct success or partial exit code.
 def _report_run(result: RunResult) -> int:
     print(f"New documents: {result.new_documents:,}")
+    if result.updated_documents:
+        print(f"Re-fetched documents with a changed date: {result.updated_documents:,}")
     print(f"Recovered details: {result.recovered_details:,}")
     empty_count = result.permanently_empty_details
     if empty_count:
@@ -204,22 +214,6 @@ def _command_download(args: argparse.Namespace) -> int:
         reporter=print,
     )
     return 0
-
-
-# Resolve the same explicit, full, or cutoff-overlap range used by update_dataset.
-def _update_range(store: Store, args: argparse.Namespace) -> tuple[date, date]:
-    end = args.until or date.today()
-    if args.since is not None:
-        start = args.since
-    elif args.full:
-        start = date(1975, 1, 1)
-    elif store.cutoff:
-        start = date.fromisoformat(store.cutoff) - timedelta(days=3)
-    else:
-        raise ValueError("Dataset has no cutoff; specify --since or use --full")
-    if start > end:
-        raise ValueError(f"since date {start} is after until date {end}")
-    return start, end
 
 
 # Resolve and validate the immutable scope selected for an update invocation.
@@ -254,14 +248,17 @@ def _command_update(args: argparse.Namespace) -> int:
             f"Dataset not found at {store.path}. Run 'presscorner download' first, "
             "or use 'presscorner update --full'."
         )
-    if not _confirm_full_scrape(args, selected_scope):
+    ensure_full_archive_dataset(store, "update")
+    if not args.dry_run and not _confirm_full_scrape(args, selected_scope):
         print("Cancelled.")
         return 0
 
     api = PressCornerAPI(request_delay=args.delay)
     if args.dry_run:
         store.load()
-        start, end = _update_range(store, args)
+        start, end = update_range(
+            store, since_date=args.since, until_date=args.until, full=args.full
+        )
         document_types = (
             ACTIVE_TYPE_CODES if selected_scope == "active" else ()
         )
@@ -323,13 +320,18 @@ def _command_build(args: argparse.Namespace) -> int:
 def _audit_range(store: Store, args: argparse.Namespace) -> tuple[date, date]:
     dates = store.frame["date"].dropna().astype(str)
     dates = dates[dates.ne("")]
-    if dates.empty and (args.since is None or args.until is None):
-        raise ValueError("Cannot infer audit dates from an empty dataset")
+    if dates.empty and args.since is None:
+        raise ValueError("Cannot infer audit dates from an empty dataset; use --since")
     start = args.since or date.fromisoformat(dates.min())
     end = args.until or date.today()
     if start > end:
         raise ValueError(f"since date {start} is after until date {end}")
     return start, end
+
+
+# Format an API count, which is missing when the count request failed.
+def _count_text(count: int | None) -> str:
+    return "n/a" if count is None else f"{count:,}"
 
 
 # Print only mismatched audit rows plus the required surplus warning and summary.
@@ -340,18 +342,21 @@ def _print_audit(results: list[AuditResult]) -> None:
         for row in problems:
             print(
                 f"{row.date_from} to {row.date_to}  "
-                f"{row.api_count:>8,}  {row.local_count:>8,}  {row.status}"
+                f"{_count_text(row.api_count):>8}  {row.local_count:>8,}  {row.status}"
             )
     deficient = sum(row.status == "deficient" for row in results)
     surplus = sum(row.status == "surplus" for row in results)
     reconciled = sum(row.status == "reconciled" for row in results)
-    matched = len(results) - deficient - surplus - reconciled
+    failed = sum(row.status == "failed" for row in results)
+    matched = len(results) - deficient - surplus - reconciled - failed
     summary = (
         f"Audited {len(results):,} window(s): {deficient:,} deficient, "
         f"{surplus:,} surplus"
     )
     if reconciled:
         summary += f", {reconciled:,} reconciled"
+    if failed:
+        summary += f", {failed:,} failed (API count unavailable)"
     print(f"{summary}, {matched:,} matched.")
     if surplus:
         print(
@@ -364,6 +369,7 @@ def _command_audit(args: argparse.Namespace) -> int:
     store = Store(args.data_dir, reporter=print)
     if not store.exists:
         raise FileNotFoundError(f"Dataset not found at {store.path}")
+    ensure_full_archive_dataset(store, "audit")
     store.load()
     start, end = _audit_range(store, args)
     api = PressCornerAPI(request_delay=args.delay)
@@ -377,8 +383,11 @@ def _command_audit(args: argparse.Namespace) -> int:
         reporter=print,
     )
     _print_audit(results)
+    failed_counts = any(row.status == "failed" for row in results)
+    if failed_counts:
+        print("WARNING: Some windows could not be counted; re-run audit to check them.")
     if not args.fix:
-        return 0
+        return 2 if failed_counts else 0
 
     repaired, run_result = repair_deficiencies(
         api,
@@ -390,7 +399,7 @@ def _command_audit(args: argparse.Namespace) -> int:
         print(
             f"Rechecked {item.before.date_from} to {item.before.date_to}: "
             f"local {item.before.local_count:,} -> {item.after.local_count:,}; "
-            f"API now {item.after.api_count:,} ({item.after.status})."
+            f"API now {_count_text(item.after.api_count)} ({item.after.status})."
         )
         if item.after.reconciled:
             print(
@@ -398,12 +407,12 @@ def _command_audit(args: argparse.Namespace) -> int:
                 "entries; local holds all retrievable documents."
             )
     run_exit_code = _report_run(run_result)
-    if any(item.after.status == "deficient" for item in repaired):
+    if any(item.after.status in {"deficient", "failed"} for item in repaired):
         print(
             "WARNING: Some deficient windows remain after repair; re-run audit --fix."
         )
         return 2
-    return run_exit_code
+    return 2 if failed_counts else run_exit_code
 
 
 # Print dataset size, date/type coverage, detail quality, failures, and release version.
@@ -424,9 +433,9 @@ def _command_status(args: argparse.Namespace) -> int:
     type_counts = frame["doc_type"].fillna("(missing)").astype(str).value_counts()
     failed_windows = len(store.load_failed_windows())
     failed_refs = len(store.load_failed_refs())
-    dataset_version = (
-        metadata.get("dataset_version") or metadata.get("version") or "n/a"
-    )
+    dataset_version = metadata.get("dataset_version") or metadata.get("version")
+    if not dataset_version and metadata.get("base_dataset_version"):
+        dataset_version = f"{metadata['base_dataset_version']} + local updates"
 
     print(f"Dataset: {store.path}")
     print(f"Total documents: {len(frame):,}")
@@ -436,7 +445,7 @@ def _command_status(args: argparse.Namespace) -> int:
     print(f"Detail complete: {detail_share:.1f}%")
     print(f"Pending windows: {failed_windows:,}")
     print(f"Pending references: {failed_refs:,}")
-    print(f"Dataset version: {dataset_version}")
+    print(f"Dataset version: {dataset_version or 'n/a'}")
     print("Top document types:")
     for code, count in type_counts.head(12).items():
         print(f"  {code}: {count:,}")
@@ -453,6 +462,22 @@ def _command_init(args: argparse.Namespace) -> int:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(EXAMPLE_CONFIG, encoding="utf-8")
     print(f"Wrote {target}.")
+    return 0
+
+
+# Print the commissioner or policy-area values a build config may use.
+def _command_lookup(args: argparse.Namespace) -> int:
+    api = PressCornerAPI()
+    entries = api.get_lookup(args.kind)
+    label = "shortDescription" if args.kind == "commissioners" else "description"
+    print(f"{'key':>6}  {'code':<16}  name")
+    for entry in sorted(entries, key=lambda item: str(item.get(label) or "")):
+        print(f"{entry.get('ky', ''):>6}  {entry.get('code') or '':<16}  {entry.get(label) or ''}")
+    if args.kind == "commissioners":
+        print(
+            "Only the current College is listed. Past commissioners can be given by "
+            "numeric key, or filtered locally on the 'commissioners' column."
+        )
     return 0
 
 
@@ -493,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": _command_status,
         "init": _command_init,
         "export": _command_export,
+        "lookup": _command_lookup,
     }
     try:
         return commands[args.command](args)

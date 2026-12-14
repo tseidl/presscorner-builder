@@ -198,3 +198,32 @@ def test_export_active_filters_to_pinned_type_codes(
     assert target.name == "press-corner-active.parquet"
     assert set(exported["doc_type"]) <= set(ACTIVE_TYPE_CODES)
     assert exported["document_id"].tolist() == ["ip_26_301"]
+
+
+# Verify named corpora in one directory keep separate pending-work ledgers.
+def test_named_datasets_have_separate_ledgers(tmp_path: Path) -> None:
+    default = Store(tmp_path)
+    climate = Store(tmp_path / "climate.parquet")
+    trade = Store(tmp_path / "trade.parquet")
+
+    climate.save_failed_refs({"IP/20/1": {"refCode": "IP/20/1"}})
+
+    assert default.failed_refs_path.name == "failed-refs.json"
+    assert climate.failed_refs_path.name == "climate.failed-refs.json"
+    assert trade.load_failed_refs() == {}
+    trade.reset()
+    assert climate.load_failed_refs() != {}
+
+
+# Verify a downloaded release version survives later local changes as its base version.
+def test_write_metadata_keeps_release_as_base_version(
+    tmp_path: Path, record_factory
+) -> None:
+    store = Store(tmp_path)
+    store.save([record_factory()])
+    store.write_metadata(dataset_version="v2026.07")
+
+    payload = store.write_metadata()
+
+    assert "dataset_version" not in payload
+    assert payload["base_dataset_version"] == "v2026.07"

@@ -10,9 +10,11 @@ from pydantic import ValidationError
 
 from presscorner_builder.api import ACTIVE_TYPE_CODES
 from presscorner_builder.config import (
+    Config,
     DescriptiveDataConfig,
     FixedDataConfig,
     config_hash,
+    corpus_hash,
     load_config,
 )
 
@@ -147,3 +149,32 @@ def test_config_hash_is_deterministic() -> None:
     second = load_config("configs/example-config.yaml")
 
     assert config_hash(first) == config_hash(second)
+
+
+# Verify references keep case after the type prefix, drop duplicates, and reject blanks.
+def test_fixed_references_normalize_prefix_only(tmp_path: Path) -> None:
+    path = _write_yaml(
+        tmp_path,
+        """
+data:
+  mode: fixed
+  references: ["ip/26/265", "AGENDA/08/a30", "IP/26/265"]
+""",
+    )
+    assert load_config(path).data.references == ["IP/26/265", "AGENDA/08/a30"]
+
+    blank = _write_yaml(tmp_path, "data:\n  mode: fixed\n  references: [null]\n")
+    with pytest.raises(ValidationError, match="must not be empty"):
+        load_config(blank)
+
+
+# Verify the corpus hash ignores politeness and metadata but tracks the data selection.
+def test_corpus_hash_tracks_only_data_selection() -> None:
+    base = Config.model_validate({"data": {"mode": "descriptive", "keywords": ["climate"]}})
+    slower = base.model_copy(
+        update={"processing": base.processing.model_copy(update={"request_delay": 3.0})}
+    )
+    other = Config.model_validate({"data": {"mode": "descriptive", "keywords": ["energy"]}})
+
+    assert corpus_hash(base) == corpus_hash(slower)
+    assert corpus_hash(base) != corpus_hash(other)

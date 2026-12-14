@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -22,12 +23,18 @@ from presscorner_builder.config import (
     DescriptiveDataConfig,
     FixedDataConfig,
     config_hash,
+    corpus_hash,
 )
 from presscorner_builder.records import build_record, document_id
 from presscorner_builder.store import DatasetScope, Reporter, Store
 from presscorner_builder.windows import month_windows
 
 LONG_FETCH_WINDOW_THRESHOLD = 12
+# Documents often appear days or weeks after their event date (speeches: median
+# ~12 days), so an update re-searches this many days before the local cutoff.
+UPDATE_OVERLAP_DAYS = 30
+# A fixed-reference run writes the parquet after this many documents.
+FIXED_SAVE_EVERY = 50
 
 KNOWN_DOCUMENT_TYPES = {
     "IP",
@@ -59,6 +66,10 @@ KNOWN_DOCUMENT_TYPES = {
     "CLDR",
     "WM",
     "DN",
+    "COUNTRY",
+    "ETW",
+    "TRANS",
+    "JP",
 }
 
 
@@ -77,13 +88,18 @@ class SearchSpec:
     commissioners: tuple[str, ...] = ()
     policy_areas: tuple[str, ...] = ()
 
-    # Expand repeated descriptive filters into independent queries for union semantics.
+    # Combine filters: values within one field are alternatives (OR), different
+    # fields must all match (AND), so each combination is one API request.
     def variants(self) -> list[dict[str, str]]:
-        variants: list[dict[str, str]] = []
-        variants.extend({"keyword": value} for value in self.keywords)
-        variants.extend({"commissioner": value} for value in self.commissioners)
-        variants.extend({"policy_area": value} for value in self.policy_areas)
-        return variants or [{}]
+        options = [
+            [{"keyword": value} for value in self.keywords] or [{}],
+            [{"commissioner": value} for value in self.commissioners] or [{}],
+            [{"policy_area": value} for value in self.policy_areas] or [{}],
+        ]
+        return [
+            {key: value for part in combination for key, value in part.items()}
+            for combination in itertools.product(*options)
+        ]
 
 
 @dataclass
@@ -91,6 +107,7 @@ class RunResult:
     """Outcome and pending-work counts from a mutating pipeline run."""
 
     new_documents: int = 0
+    updated_documents: int = 0
     recovered_details: int = 0
     permanently_empty_details: int = 0
     completed_windows: int = 0
@@ -380,6 +397,34 @@ def _process_summaries(
     )
 
 
+# Count documents fetched in this run, which is what --limit caps.
+def _fetched(result: RunResult) -> int:
+    return result.new_documents + result.updated_documents
+
+
+# Split search summaries into unknown documents and known ones whose date changed.
+# The Commission re-dates revised documents (notably factsheets); re-fetching them
+# keeps the stored date and text current and lets audit counts reconcile.
+def _classify_summaries(
+    summaries: list[dict[str, Any]], store: Store
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    frame = store.frame
+    local_dates = dict(
+        zip(frame["document_id"].astype(str), frame["date"].fillna("").astype(str))
+    )
+    missing: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    for summary in summaries:
+        doc_id = document_id(str(summary.get("refCode") or ""))
+        if doc_id not in local_dates:
+            missing.append(summary)
+            continue
+        api_date = str(summary.get("eventDate") or "")[:10]
+        if api_date and api_date != local_dates[doc_id][:10]:
+            changed.append(summary)
+    return missing, changed
+
+
 # Queue requested windows durably so interruption cannot turn an unfinished range into success.
 def _queued_windows(
     store: Store,
@@ -447,7 +492,7 @@ def run_windows(
     iterable = tqdm(queue, desc="Windows", unit="window", disable=not progress)
 
     for window in iterable:
-        if limit is not None and result.new_documents >= limit:
+        if limit is not None and _fetched(result) >= limit:
             result.limit_reached = True
             break
 
@@ -459,17 +504,14 @@ def run_windows(
             report(f"WINDOW FAILED: {error}")
             continue
 
-        existing_ids = store.existing_ids
-        missing = [
-            summary
-            for summary in summaries
-            if document_id(str(summary.get("refCode") or "")) not in existing_ids
-        ]
-        remaining = None if limit is None else limit - result.new_documents
-        selected = missing if remaining is None else missing[:remaining]
-        report(
-            f"Window returned {len(summaries):,}; {len(missing):,} document(s) are new."
-        )
+        missing, changed = _classify_summaries(summaries, store)
+        candidates = missing + changed
+        remaining = None if limit is None else limit - _fetched(result)
+        selected = candidates if remaining is None else candidates[:remaining]
+        message = f"Window returned {len(summaries):,}; {len(missing):,} document(s) are new"
+        if changed:
+            message += f"; {len(changed):,} changed date and will be re-fetched"
+        report(message + ".")
         batch_result = _process_summaries(
             api,
             store,
@@ -479,13 +521,15 @@ def run_windows(
             progress=progress,
             description=f"Documents {window[0]:%Y-%m}",
         )
-        result.new_documents += batch_result.stored
+        new_count = min(len(selected), len(missing))
+        result.new_documents += new_count
+        result.updated_documents += len(selected) - new_count
         result.permanently_empty_details += batch_result.permanently_empty
         result.window_additions[window] = batch_result.stored
         store.save()
         _clear_resolved_reference_failures(store)
 
-        if len(selected) == len(missing):
+        if len(selected) == len(candidates):
             ledger.pop(_window_key(window), None)
             store.save_failed_windows(ledger.values())
             result.completed_windows += 1
@@ -533,6 +577,7 @@ def run_fixed(
     ]
     iterable = tqdm(missing, desc="Documents", unit="document", disable=not progress)
 
+    unsaved = 0
     for reference in iterable:
         if limit is not None and result.new_documents >= limit:
             result.limit_reached = True
@@ -549,8 +594,15 @@ def run_fixed(
         )
         result.new_documents += batch_result.stored
         result.permanently_empty_details += batch_result.permanently_empty
+        unsaved += batch_result.stored
+        # Failures are in the ledger already; unsaved rows are simply re-fetched
+        # after an interruption, so saving in batches loses no work durably.
+        if unsaved >= FIXED_SAVE_EVERY:
+            store.save()
+            unsaved = 0
+    if unsaved:
         store.save()
-        _clear_resolved_reference_failures(store)
+    _clear_resolved_reference_failures(store)
 
     result.pending_windows = len(store.load_failed_windows())
     result.pending_refs = len(store.load_failed_refs())
@@ -589,6 +641,42 @@ def dry_run_windows(
     return results
 
 
+# Resolve the update range: explicit dates, the full archive, or the local cutoff
+# minus an overlap that catches documents published after their event date.
+def update_range(
+    store: Store,
+    *,
+    since_date: date | None = None,
+    until_date: date | None = None,
+    full: bool = False,
+) -> tuple[date, date]:
+    """Return the inclusive ``(start, end)`` dates an update searches."""
+    end = until_date or date.today()
+    if since_date is not None:
+        start = since_date
+    elif full:
+        start = date(1975, 1, 1)
+    elif store.cutoff:
+        # A future-dated record must not push the start past today.
+        cutoff = min(date.fromisoformat(store.cutoff[:10]), end)
+        start = cutoff - timedelta(days=UPDATE_OVERLAP_DAYS)
+    else:
+        raise ValueError("Dataset has no cutoff; specify --since or use --full")
+    if start > end:
+        raise ValueError(f"since date {start} is after until date {end}")
+    return start, end
+
+
+# Refuse dataset-wide maintenance on a corpus built from a YAML config, because
+# unfiltered update/audit requests would fill it with out-of-scope documents.
+def ensure_full_archive_dataset(store: Store, command: str) -> None:
+    if store.exists and store.load_metadata().get("config_hash"):
+        raise ValueError(
+            f"{store.path} was built from a YAML config; '{command}' works only on the "
+            "full archive dataset. Re-run 'presscorner build <config>' to extend it."
+        )
+
+
 # Calculate the default overlapping incremental date range and run its month queue.
 def update_dataset(
     api: PressCornerAPI,
@@ -602,9 +690,10 @@ def update_dataset(
     progress: bool = True,
     reporter: Reporter | None = None,
 ) -> RunResult:
-    """Top up a full dataset, overlapping its cutoff by three days by default."""
+    """Top up a full dataset, re-searching ``UPDATE_OVERLAP_DAYS`` before its cutoff."""
     report = reporter or _quiet_reporter
     existed = store.exists
+    ensure_full_archive_dataset(store, "update")
     store.load()
     if scope not in {None, "active", "all"}:
         raise ValueError("scope must be 'active' or 'all'")
@@ -625,18 +714,9 @@ def update_dataset(
     else:
         selected_scope = recorded_scope
 
-    end = until_date or date.today()
-    if since_date is not None:
-        start = since_date
-    elif full:
-        start = date(1975, 1, 1)
-    elif store.cutoff:
-        start = date.fromisoformat(store.cutoff) - timedelta(days=3)
-    else:
-        raise ValueError(
-            "Existing dataset has no cutoff; specify --since or use --full"
-        )
-
+    start, end = update_range(
+        store, since_date=since_date, until_date=until_date, full=full
+    )
     requested_windows = month_windows(start, end)
     if not existed:
         store.write_metadata(scope=selected_scope)
@@ -675,6 +755,53 @@ def warn_unknown_document_types(
         )
 
 
+# Map one filter value to the API's numeric key. Numeric values pass through, so
+# past commissioners missing from the current lookup list can still be used.
+def _resolve_values(
+    api: PressCornerAPI, kind: str, values: Iterable[str], language: str
+) -> tuple[str, ...]:
+    requested = list(values)
+    if all(value.isdigit() for value in requested):
+        return tuple(requested)
+    entries = api.get_lookup(kind, language=language)
+    index: dict[str, str] = {}
+    for entry in entries:
+        key = str(entry.get("ky") or "")
+        for label in (
+            entry.get("code"),
+            entry.get("shortDescription"),
+            entry.get("longDescription"),
+            entry.get("description"),
+        ):
+            if key and label:
+                index[str(label).strip().casefold()] = key
+    resolved: list[str] = []
+    for value in requested:
+        if value.isdigit():
+            resolved.append(value)
+        elif value.casefold() in index:
+            resolved.append(index[value.casefold()])
+        else:
+            raise ValueError(
+                f"Unknown {kind} filter value {value!r}. Run 'presscorner lookup {kind}' "
+                "for valid names, codes, and numeric keys."
+            )
+    return tuple(resolved)
+
+
+# Refuse to resume a corpus whose data selection changed since it was built.
+def _ensure_same_corpus(config: Config, store: Store) -> None:
+    if not store.exists:
+        return
+    previous = store.load_metadata().get("corpus_hash")
+    if previous and previous != corpus_hash(config):
+        raise ValueError(
+            f"The data settings in this config differ from those that built {store.path}. "
+            "Resuming would mix two corpora: use --fresh to rebuild, or set a new "
+            "output.dataset_name."
+        )
+
+
 # Run either descriptive month windows or fixed references from validated configuration.
 def build_corpus(
     config: Config,
@@ -687,6 +814,7 @@ def build_corpus(
 ) -> RunResult:
     """Build or resume a config-defined corpus and stamp its provenance sidecar."""
     report = reporter or _quiet_reporter
+    _ensure_same_corpus(config, store)
     metadata_scope: DatasetScope = "all"
     if isinstance(config.data, DescriptiveDataConfig):
         warn_unknown_document_types(config.data.document_types, report)
@@ -697,8 +825,12 @@ def build_corpus(
             language=config.data.language,
             document_types=tuple(config.data.document_types),
             keywords=tuple(config.data.keywords),
-            commissioners=tuple(config.data.commissioners),
-            policy_areas=tuple(config.data.policy_areas),
+            commissioners=_resolve_values(
+                api, "commissioners", config.data.commissioners, config.data.language
+            ),
+            policy_areas=_resolve_values(
+                api, "policies", config.data.policy_areas, config.data.language
+            ),
         )
         result = run_windows(
             api,
@@ -726,6 +858,7 @@ def build_corpus(
 
     store.write_metadata(
         config_digest=config_hash(config),
+        corpus_digest=corpus_hash(config),
         project_metadata=config.metadata.model_dump(mode="json"),
         scope=metadata_scope,
     )

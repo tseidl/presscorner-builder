@@ -23,13 +23,17 @@ class AuditResult:
 
     date_from: date
     date_to: date
-    api_count: int
+    api_count: int | None
     local_count: int
     reconciled: bool = False
 
-    # Classify the window, including server-count inflation reconciled by enumeration.
+    # Classify the window; ``failed`` means the API count could not be read.
     @property
-    def status(self) -> Literal["match", "deficient", "surplus", "reconciled"]:
+    def status(
+        self,
+    ) -> Literal["match", "deficient", "surplus", "reconciled", "failed"]:
+        if self.api_count is None:
+            return "failed"
         if self.reconciled:
             return "reconciled"
         if self.api_count > self.local_count:
@@ -41,6 +45,8 @@ class AuditResult:
     # Return the signed number of API records missing from local state.
     @property
     def difference(self) -> int:
+        if self.api_count is None:
+            return 0
         return self.api_count - self.local_count
 
 
@@ -99,6 +105,16 @@ def local_count(frame: pd.DataFrame, date_from: date, date_to: date) -> int:
     return int(mask.fillna(False).sum())
 
 
+# Read one API count, recording a failed request instead of aborting a long audit.
+def _api_count(
+    api: PressCornerAPI, date_from: date, date_to: date, kwargs: dict[str, Any]
+) -> int | None:
+    try:
+        return api.count_window(date_from, date_to, **kwargs)
+    except WindowFetchError:
+        return None
+
+
 # Reconcile every requested window against a fresh one-result API count.
 def reconcile_windows(
     api: PressCornerAPI,
@@ -127,7 +143,7 @@ def reconcile_windows(
             AuditResult(
                 date_from=date_from,
                 date_to=date_to,
-                api_count=api.count_window(date_from, date_to, **kwargs),
+                api_count=_api_count(api, date_from, date_to, kwargs),
                 local_count=local_count(frame, date_from, date_to),
             )
         )
@@ -136,11 +152,11 @@ def reconcile_windows(
 
 # Return only count comparisons that need user attention.
 def mismatches(results: Iterable[AuditResult]) -> list[AuditResult]:
-    """Filter out exact API/local matches while retaining deficits and surpluses."""
+    """Filter out matches, keeping deficits, surpluses, and failed counts."""
     return [
         result
         for result in results
-        if result.status in {"deficient", "surplus"}
+        if result.status in {"deficient", "surplus", "failed"}
     ]
 
 
@@ -177,6 +193,30 @@ def audit_store(
     )
 
 
+# Split deficient year windows into month windows and count those months.
+def _expand_to_months(
+    api: PressCornerAPI,
+    store: Store,
+    results: list[AuditResult],
+    kwargs: dict[str, Any],
+) -> list[AuditResult]:
+    expanded: list[AuditResult] = []
+    for result in results:
+        if result.status != "deficient" or result.date_from.month == result.date_to.month:
+            expanded.append(result)
+            continue
+        for date_from, date_to in month_windows(result.date_from, result.date_to):
+            expanded.append(
+                AuditResult(
+                    date_from=date_from,
+                    date_to=date_to,
+                    api_count=_api_count(api, date_from, date_to, kwargs),
+                    local_count=store.count_window(date_from, date_to),
+                )
+            )
+    return expanded
+
+
 # Re-fetch deficient windows and then recompute their API/local counts.
 def repair_deficiencies(
     api: PressCornerAPI,
@@ -187,11 +227,20 @@ def repair_deficiencies(
     progress: bool = True,
     reporter: Reporter | None = None,
 ) -> tuple[list[RepairResult], RunResult]:
-    """Repair only API-deficient windows; local surplus rows are never deleted."""
-    deficient = [result for result in results if result.status == "deficient"]
-    windows = [(result.date_from, result.date_to) for result in deficient]
+    """Repair API-deficient windows month by month; never delete local rows.
+
+    Pending work left by an earlier run is processed too, so a clean repair can
+    finish with an empty ledger. Year-level deficits are first split into months
+    to keep the month-window checkpointing invariant.
+    """
     document_types = ACTIVE_TYPE_CODES if store.scope == "active" else ()
     search_kwargs = _search_kwargs(language, document_types)
+    deficient = [
+        result
+        for result in _expand_to_months(api, store, list(results), search_kwargs)
+        if result.status == "deficient"
+    ]
+    windows = [(result.date_from, result.date_to) for result in deficient]
     run_result = run_windows(
         api,
         store,
@@ -200,8 +249,6 @@ def repair_deficiencies(
             language=language,
             document_types=tuple(document_types),
         ),
-        retry_pending=False,
-        retry_details=False,
         progress=progress,
         reporter=reporter,
     )
@@ -210,45 +257,50 @@ def repair_deficiencies(
         after = AuditResult(
             date_from=before.date_from,
             date_to=before.date_to,
-            api_count=api.count_window(
-                before.date_from, before.date_to, **search_kwargs
-            ),
+            api_count=_api_count(api, before.date_from, before.date_to, search_kwargs),
             local_count=store.count_window(before.date_from, before.date_to),
         )
-        window = (before.date_from, before.date_to)
-        if (
-            after.status == "deficient"
-            and window in run_result.window_additions
-            and run_result.window_additions[window] == 0
+        if after.status == "deficient" and _is_phantom_count(
+            api, store, after, search_kwargs
         ):
-            try:
-                summaries = api.search_window(
-                    before.date_from,
-                    before.date_to,
-                    **search_kwargs,
-                )
-            except WindowFetchError:
-                summaries = []
-                enumeration_ok = False
-            else:
-                existing_ids = store.existing_ids
-                returned_ids: set[str] = set()
-                enumeration_ok = True
-                for summary in summaries:
-                    reference = str(summary.get("refCode") or "").strip()
-                    if not reference:
-                        enumeration_ok = False
-                        break
-                    returned_ids.add(document_id(reference))
-                enumeration_ok = enumeration_ok and returned_ids <= existing_ids
-            if enumeration_ok:
-                after = AuditResult(
-                    date_from=after.date_from,
-                    date_to=after.date_to,
-                    api_count=after.api_count,
-                    local_count=after.local_count,
-                    reconciled=True,
-                )
+            after = AuditResult(
+                date_from=after.date_from,
+                date_to=after.date_to,
+                api_count=after.api_count,
+                local_count=after.local_count,
+                reconciled=True,
+            )
         repaired.append(RepairResult(before=before, after=after))
     store.write_metadata()
     return repaired, run_result
+
+
+# A window's count is inflated ("phantom" index entries) only when a full listing
+# returns fewer documents than the count claims and every listed one is stored
+# locally with the same date. Anything else is a real gap.
+def _is_phantom_count(
+    api: PressCornerAPI,
+    store: Store,
+    after: AuditResult,
+    search_kwargs: dict[str, Any],
+) -> bool:
+    try:
+        summaries = api.search_window(after.date_from, after.date_to, **search_kwargs)
+    except WindowFetchError:
+        return False
+    returned_ids: set[str] = set()
+    for summary in summaries:
+        reference = str(summary.get("refCode") or "").strip()
+        if not reference:
+            return False
+        returned_ids.add(document_id(reference))
+    dates = store.frame["date"].astype("string")
+    in_window = (
+        dates.ge(after.date_from.isoformat()) & dates.le(after.date_to.isoformat())
+    ).fillna(False)
+    window_ids = set(store.frame.loc[in_window, "document_id"].astype(str))
+    return (
+        after.api_count is not None
+        and len(returned_ids) < after.api_count
+        and returned_ids <= window_ids
+    )

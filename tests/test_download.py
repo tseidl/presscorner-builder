@@ -161,3 +161,22 @@ def test_download_refuses_existing_dataset(tmp_path: Path) -> None:
 
     with pytest.raises(FileExistsError, match="Refusing"):
         download_dataset(data_dir, progress=False)
+
+
+# Verify a forced reinstall clears pending-work ledgers that belonged to the old file.
+def test_forced_download_clears_stale_ledgers(tmp_path: Path, monkeypatch) -> None:
+    payload = _parquet_bytes(tmp_path)
+    session = FakeDownloadSession({DATASET_URL: _response(body=payload)})
+    monkeypatch.setattr(
+        "presscorner_builder.download.requests.Session", lambda: session
+    )
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "press-corner.parquet").write_bytes(payload)
+    (data_dir / "failed-windows.json").write_text('[{"date_from": "2020-01-01", "date_to": "2020-01-31"}]')
+    (data_dir / "failed-refs.json").write_text('{"IP/20/9": {}}')
+
+    download_dataset(data_dir, url=DATASET_URL, force=True, progress=False)
+
+    assert not (data_dir / "failed-windows.json").exists()
+    assert not (data_dir / "failed-refs.json").exists()

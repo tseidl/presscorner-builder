@@ -1,8 +1,8 @@
 {
-  "version": "v2026.07",
-  "cutoff": "2026-07-24",
+  "version": "v2026.12",
+  "cutoff": "2026-12-14",
   "scope": "all",
-  "url": "https://zenodo.org/records/21536428/files/press-corner.parquet?download=1",
-  "sha256": "7e00ba51eb1052396d44bdb2f1abd32909cd07a93b276a351e6d8a662bedf064",
-  "size_bytes": 481213160
+  "url": "https://zenodo.org/records/25193425/files/press-corner.parquet?download=1",
+  "sha256": "c1879b898ce8ebf16620386966fd797dc9f03f4a3213a2913b9fe0d9693dc34c",
+  "size_bytes": 484787566
 }

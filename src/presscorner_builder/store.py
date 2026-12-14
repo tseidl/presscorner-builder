@@ -38,6 +38,7 @@ TYPE_FILE_STEMS = {
     "INF": "infringement-decisions",
     "FS": "factsheets",
     "AC": "news-articles",
+    "JP": "joint-press-releases",
 }
 
 
@@ -97,6 +98,25 @@ def _write_json(path: Path, payload: Any) -> None:
             temp_path.unlink()
 
 
+# Write a parquet or CSV export atomically so an interrupted export never leaves a partial file.
+def _write_export(frame: pd.DataFrame, target: Path, *, csv: bool = False) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        dir=target.parent, prefix=f".{target.stem}-", suffix=".tmp", delete=False
+    )
+    temp_path = Path(handle.name)
+    handle.close()
+    try:
+        if csv:
+            frame.to_csv(temp_path, index=False)
+        else:
+            frame.to_parquet(temp_path, index=False, compression="snappy")
+        os.replace(temp_path, target)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
 # Read a JSON file or return the supplied default when it does not exist.
 def _read_json(path: Path, default: Any) -> Any:
     if not path.exists():
@@ -122,8 +142,11 @@ class Store:
             else candidate / "press-corner.parquet"
         )
         self.meta_path = self.path.with_suffix(".meta.json")
-        self.failed_windows_path = self.path.parent / "failed-windows.json"
-        self.failed_refs_path = self.path.parent / "failed-refs.json"
+        # The default dataset keeps its historical ledger names; any other dataset
+        # gets its own, so several corpora can share one output directory.
+        ledger_prefix = "" if self.path.stem == "press-corner" else f"{self.path.stem}."
+        self.failed_windows_path = self.path.parent / f"{ledger_prefix}failed-windows.json"
+        self.failed_refs_path = self.path.parent / f"{ledger_prefix}failed-refs.json"
         self.reporter = reporter or _quiet_reporter
         self._frame: pd.DataFrame | None = None
 
@@ -346,14 +369,21 @@ class Store:
         self,
         *,
         config_digest: str | None = None,
+        corpus_digest: str | None = None,
         project_metadata: Mapping[str, Any] | None = None,
         dataset_version: str | None = None,
         scope: DatasetScope | None = None,
     ) -> dict[str, Any]:
-        """Stamp package, date, type, provenance, and pending-work metadata."""
+        """Stamp package, date, type, provenance, and pending-work metadata.
+
+        Provenance fields not supplied are carried over from the existing sidecar.
+        A published ``dataset_version`` is kept as ``base_dataset_version`` once the
+        local file has been changed, because the file no longer equals that release.
+        """
         dataset_scope = self.scope if scope is None else scope
         if dataset_scope not in {"active", "all"}:
             raise ValueError("scope must be 'active' or 'all'")
+        previous = self.load_metadata()
         frame = self.frame
         type_counts = (
             frame["doc_type"].dropna().astype(str).value_counts().sort_index().to_dict()
@@ -369,7 +399,8 @@ class Store:
             "per_type_counts": {
                 str(key): int(value) for key, value in type_counts.items()
             },
-            "config_hash": config_digest,
+            "config_hash": config_digest or previous.get("config_hash"),
+            "corpus_hash": corpus_digest or previous.get("corpus_hash"),
             "failed_windows": failed_windows,
             "failed_refs": failed_refs,
             "failed_window_count": len(failed_windows),
@@ -377,8 +408,14 @@ class Store:
         }
         if project_metadata is not None:
             payload["metadata"] = dict(project_metadata)
+        elif "metadata" in previous:
+            payload["metadata"] = previous["metadata"]
         if dataset_version is not None:
             payload["dataset_version"] = dataset_version
+        else:
+            base = previous.get("dataset_version") or previous.get("base_dataset_version")
+            if base:
+                payload["base_dataset_version"] = base
         _write_json(self.meta_path, payload)
         return payload
 
@@ -412,13 +449,13 @@ class Store:
             if subset.empty:
                 continue
             target = output_dir / f"{stem}.parquet"
-            subset.to_parquet(target, index=False, compression="snappy")
+            _write_export(subset, target)
             written.append(target)
 
         other = frame.loc[~frame["doc_type"].isin(TYPE_FILE_STEMS)]
         if not other.empty:
             target = output_dir / "other.parquet"
-            other.to_parquet(target, index=False, compression="snappy")
+            _write_export(other, target)
             written.append(target)
         return written
 
@@ -430,15 +467,13 @@ class Store:
             if path is not None
             else self.path.with_name(f"{self.path.stem}-active.parquet")
         )
-        target.parent.mkdir(parents=True, exist_ok=True)
         subset = self.frame.loc[self.frame["doc_type"].isin(ACTIVE_TYPE_CODES)]
-        subset.to_parquet(target, index=False, compression="snappy")
+        _write_export(subset, target)
         return target
 
     # Export the complete current dataset as a CSV file beside the parquet source.
     def export_csv(self, path: str | Path | None = None) -> Path:
         """Write a UTF-8 CSV representation and return its path."""
         target = Path(path) if path is not None else self.path.with_suffix(".csv")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        self.frame.to_csv(target, index=False)
+        _write_export(self.frame, target, csv=True)
         return target

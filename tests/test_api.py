@@ -186,3 +186,38 @@ def test_unfiltered_search_omits_document_type_parameter(monkeypatch) -> None:
     api.search_page(date(2020, 1, 1), date(2020, 1, 31))
 
     assert "documentTypeCodes" not in session.calls[0][1]
+
+
+# Verify rate limiting (429) and a dropped chunked body are retried, not fatal.
+def test_rate_limit_and_chunked_errors_are_retried(monkeypatch) -> None:
+    session = FakeSession(
+        [
+            _response(429),
+            requests.exceptions.ChunkedEncodingError("connection reset"),
+            _response(json_payload={"totalNumber": 0, "docuLanguageListResources": []}),
+        ]
+    )
+    monkeypatch.setattr("presscorner_builder.api.requests.Session", lambda: session)
+    api = PressCornerAPI(request_delay=0, sleep=lambda seconds: None)
+
+    payload = api.search_page(date(2020, 1, 1), date(2020, 1, 31))
+
+    assert payload["totalNumber"] == 0
+    assert len(session.calls) == 3
+
+
+# Verify a document repeated across shifting pages is counted once, so pagination continues.
+def test_pagination_counts_repeated_documents_once(monkeypatch) -> None:
+    page = lambda refs: _response(  # noqa: E731
+        json_payload={
+            "totalNumber": 3,
+            "docuLanguageListResources": [{"refCode": ref} for ref in refs],
+        }
+    )
+    session = FakeSession([page(["IP/20/1", "IP/20/2"]), page(["IP/20/2", "IP/20/3"])])
+    monkeypatch.setattr("presscorner_builder.api.requests.Session", lambda: session)
+    api = PressCornerAPI(request_delay=0, sleep=lambda seconds: None)
+
+    documents = api.search_window(date(2020, 1, 1), date(2020, 1, 31))
+
+    assert [item["refCode"] for item in documents] == ["IP/20/1", "IP/20/2", "IP/20/3"]

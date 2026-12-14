@@ -9,9 +9,27 @@ from pathlib import Path
 from typing import Annotated, Literal, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from presscorner_builder.api import ACTIVE_TYPE_CODES
+
+
+# Reject null or blank list entries, which YAML produces from stray dashes or "null".
+def _reject_empty_entries(values: list[object], field: str) -> None:
+    if any(value is None or not str(value).strip() for value in values):
+        raise ValueError(f"{field}: entries must not be empty or null")
+
+
+# De-duplicate a list while keeping its first-seen order.
+def _unique(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(values))
 
 
 class StrictModel(BaseModel):
@@ -50,7 +68,8 @@ class DescriptiveDataConfig(StrictModel):
             return list(ACTIVE_TYPE_CODES)
         if not isinstance(values, list):
             return values
-        normalized = [str(value).strip().upper() for value in values]
+        _reject_empty_entries(values, "document_types")
+        normalized = _unique([str(value).strip().upper() for value in values])
         if "ACTIVE" in normalized:
             if any(value != "ACTIVE" for value in normalized):
                 raise ValueError(
@@ -58,6 +77,17 @@ class DescriptiveDataConfig(StrictModel):
                 )
             return list(ACTIVE_TYPE_CODES)
         return normalized
+
+    # Strip, de-duplicate, and reject empty keyword, commissioner, and policy entries.
+    @field_validator("keywords", "commissioners", "policy_areas", mode="before")
+    @classmethod
+    def normalize_filter_values(cls, values: object, info: ValidationInfo) -> object:
+        if values is None:
+            return []
+        if not isinstance(values, list):
+            return values
+        _reject_empty_entries(values, info.field_name or "filter")
+        return _unique([str(value).strip() for value in values])
 
     # Ensure an explicitly bounded descriptive date range is coherent.
     @model_validator(mode="after")
@@ -74,7 +104,8 @@ class FixedDataConfig(StrictModel):
     references: list[str] = Field(default_factory=list)
     language: str = "en"
 
-    # Normalize reference codes while retaining arbitrary valid archive prefixes.
+    # Uppercase only the type prefix: the API is case-sensitive and some legacy
+    # references carry lowercase letters after it (e.g. AGENDA/08/a30).
     @field_validator("references", mode="before")
     @classmethod
     def normalize_references(cls, values: object) -> object:
@@ -82,7 +113,12 @@ class FixedDataConfig(StrictModel):
             return []
         if not isinstance(values, list):
             return values
-        return [str(value).strip().upper() for value in values]
+        _reject_empty_entries(values, "references")
+        normalized = []
+        for value in values:
+            prefix, separator, rest = str(value).strip().partition("/")
+            normalized.append(f"{prefix.upper()}{separator}{rest}")
+        return _unique(normalized)
 
 
 DataConfig = Annotated[
@@ -140,5 +176,20 @@ def load_config(path: str | Path) -> Config:
 def config_hash(config: Config) -> str:
     """Return a SHA-256 hash of the normalized configuration values."""
     payload = config.model_dump(mode="json")
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+# Hash only the settings that decide which documents and columns a corpus contains.
+def corpus_hash(config: Config) -> str:
+    """Return a SHA-256 hash of the data selection and ``keep_html``.
+
+    Unlike ``config_hash``, this ignores request delay, metadata, and output
+    location, so it changes only when resuming would mix two different corpora.
+    """
+    payload = {
+        "data": config.data.model_dump(mode="json"),
+        "keep_html": config.processing.keep_html,
+    }
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

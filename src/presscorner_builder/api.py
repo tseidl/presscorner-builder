@@ -15,6 +15,7 @@ from presscorner_builder import __version__
 BASE_URL = "https://ec.europa.eu/commission/presscorner"
 DEFAULT_TIMEOUT = 30.0
 MAX_ATTEMPTS = 4
+RETRYABLE_STATUS_CODES = {408, 429}
 ACTIVE_TYPE_CODES: tuple[str, ...] = (
     "IP",
     "SPEECH",
@@ -25,6 +26,7 @@ ACTIVE_TYPE_CODES: tuple[str, ...] = (
     "QANDA",
     "FS",
     "INF",
+    "JP",  # Joint press release, advertised since October 2026
 )
 
 
@@ -107,7 +109,10 @@ class PressCornerAPI:
                 response = self.session.get(
                     url, params=request_params, timeout=self.timeout
                 )
-                if response.status_code >= 500:
+                if (
+                    response.status_code >= 500
+                    or response.status_code in RETRYABLE_STATUS_CODES
+                ):
                     raise _TransientRequestError(f"HTTP {response.status_code}")
                 response.raise_for_status()
                 if allow_empty_body and not response.content.strip():
@@ -117,6 +122,8 @@ class PressCornerAPI:
                 _TransientRequestError,
                 requests.ConnectionError,
                 requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError,
                 ValueError,
             ) as error:
                 last_error = error
@@ -201,6 +208,7 @@ class PressCornerAPI:
     ) -> list[dict[str, Any]]:
         """Paginate until the reported total is collected or an empty page is seen."""
         documents: list[dict[str, Any]] = []
+        seen_references: set[str] = set()
         page_number = 1
 
         while True:
@@ -218,7 +226,15 @@ class PressCornerAPI:
             page = payload["docuLanguageListResources"]
             if not page:
                 break
-            documents.extend(item for item in page if isinstance(item, dict))
+            for item in page:
+                if not isinstance(item, dict):
+                    continue
+                reference = str(item.get("refCode") or "").strip()
+                # Page boundaries can shift while paginating; count each document once.
+                if reference and reference in seen_references:
+                    continue
+                seen_references.add(reference)
+                documents.append(item)
             try:
                 total = int(payload.get("totalNumber", 0))
             except (TypeError, ValueError) as error:
@@ -278,6 +294,17 @@ class PressCornerAPI:
         if payload is DetailFetchOutcome.PERMANENTLY_EMPTY:
             return payload
         return payload if isinstance(payload, dict) and payload else None
+
+    # Fetch a lookup list (commissioners or policy areas) used to resolve filter values.
+    def get_lookup(self, kind: str, *, language: str = "en") -> list[dict[str, Any]]:
+        """Return the advertised commissioners or policies; raise if unavailable."""
+        endpoints = {"commissioners": "/api/commissioners", "policies": "/api/policies"}
+        if kind not in endpoints:
+            raise ValueError(f"Unknown lookup kind: {kind}")
+        payload = self._request_json(endpoints[kind], {"language": language})
+        if not isinstance(payload, list):
+            raise RuntimeError(f"Press Corner returned an invalid {kind} list")
+        return [item for item in payload if isinstance(item, dict)]
 
     # Fetch the active document-type list for diagnostics without using it as validation.
     def get_document_types(self, *, language: str = "en") -> list[dict[str, Any]]:

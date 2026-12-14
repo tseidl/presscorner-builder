@@ -62,7 +62,7 @@ Response (verified structure):
 May return empty body / non-JSON for some references — treat as detail-failure, not crash.
 
 ### GET /api/docutypes
-Params: `language`. Lists only the ~9 currently active codes. The archive contains 30+ codes
+Params: `language`. Lists only the ~10 currently active codes (JP, Joint press release, added Oct 2026). The archive contains 30+ codes
 (legacy RAPID types: BIO, PRES, CJE, PESC, CES, COR, ECA, EO, BEI, OLAF, EDPS, EPSO, STAT,
 P, DOC, AGENDA, CLDR, WM, DN, ...). Any code can be passed to /api/search. Do NOT validate
 type codes against /api/docutypes; accept any code, warn (not error) on unknown ones.
@@ -172,9 +172,10 @@ data:
   document_types: []         # any codes, empty = all
   start_date: 1975-01-01     # date
   end_date: null             # null = today
-  keywords: []               # each sent as `global` search; results unioned
-  commissioners: []          # passed to `commissioner` param; unioned
-  policy_areas: []           # passed to `policyarea` param; unioned
+  keywords: []               # `global` param; values OR'd
+  commissioners: []          # `commissioner` param (numeric key); values OR'd
+  policy_areas: []           # `policyarea` param (numeric key); values OR'd
+  # Different fields are AND'd: one request per combination (v0.2, see below).
   language: en
   # fixed:
   references: []             # e.g. ["IP/26/301", "SPEECH/26/1671"]
@@ -209,7 +210,7 @@ descriptive mode.
   placeholder values and a comment-free TODO note in README.
 - `presscorner update [--data-dir] [--since] [--until] [--limit N] [--dry-run]`
   Incremental top-up of the full dataset: load store (migrating legacy schema if needed),
-  retry failed windows/refs, determine since = (cutoff minus 3 days overlap) unless --since
+  retry failed windows/refs, determine since = (cutoff minus 30 days overlap; was 3 days before v0.2) unless --since
   given, fetch windows to today, append, save. --dry-run: report window counts vs local
   without fetching details. --limit N stops after N new documents (canary).
   If no parquet exists: tell the user to run `download` first, or `update --full` to
@@ -365,3 +366,37 @@ pytest, all HTTP mocked. Cover at least:
   reporter/logging pattern is fine).
 - Keep it readable over clever; no premature abstraction; no unused code.
 - Do NOT write README.md (the maintainer writes it). Write docstrings.
+
+
+## v0.2 maintenance fixes (implemented 2026-12-14)
+
+Found during the 2026-12 refresh (code review by Claude + Gemini, confirmed on live data):
+
+- **Re-dated documents.** The Commission re-dates revised documents (seen: factsheets
+  FS/25/2169-2171 moved 2025-09-23 -> 2026-11-21). A search summary whose `eventDate`
+  differs from the stored `date` is re-fetched and replaces the row
+  (`RunResult.updated_documents`). Before, such rows kept stale date and text, and
+  audit mislabelled the resulting gap as phantom counts.
+- **Phantom definition.** A window is `reconciled` only if a full listing returns fewer
+  documents than `totalNumber` and every listed document is stored with a date in that
+  window.
+- **Update overlap** is 30 days (`UPDATE_OVERLAP_DAYS`): in 2023+ data ~9% of documents
+  are published >3 days after their event date (speeches: median 12 days). A
+  future-dated cutoff is clamped to today.
+- **Filters.** The API's `commissioner` and `policyarea` params accept only numeric keys
+  (names/codes return HTTP 400). Config values (name, code, or key) are resolved through
+  `/api/commissioners` (current College only) and `/api/policies`; numeric keys pass
+  through. Fields are AND'd (verified: one request with keyword + commissioner narrows
+  the count), values within a field OR'd. `presscorner lookup` lists valid values.
+- **Ledgers** are per dataset: `press-corner` keeps `failed-windows.json` /
+  `failed-refs.json`; any other stem uses `{stem}.failed-windows.json` etc.
+- **Corpus guard.** The sidecar stores `corpus_hash` (data selection + keep_html);
+  `build` refuses to resume when it changed (use `--fresh`). `update`/`audit` refuse
+  datasets with a `config_hash` (config-built corpora).
+- **Robustness.** A failed audit count marks the window `failed` (exit 2) instead of
+  aborting; year-level deficits are split into months before repair; `audit --fix`
+  also clears pending ledger work; HTTP 408/429 and chunked/decoding errors are retried;
+  pagination counts each refCode once; `download --force` clears stale ledgers;
+  `write_metadata` carries provenance over and keeps a release as `base_dataset_version`;
+  references uppercase only their type prefix (the API is case-sensitive; `AGENDA/08/a30`);
+  exports are atomic; fixed-reference runs save every 50 documents.
